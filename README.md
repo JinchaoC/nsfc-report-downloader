@@ -7,7 +7,8 @@
 ## ✨ 特性
 
 - **只输入一个网址即可**：自动解析报告 ID、自动探测总页数、自动命名输出文件。
-- **无需任何第三方依赖**：只用 Python 标准库（`urllib` / `zlib` / `threading`），下载与合成都不依赖 `Pillow`、`img2pdf` 等。
+- **核心功能零依赖**：下载与 PDF 合成只用 Python 标准库（`urllib` / `zlib` / `threading`），不依赖 `Pillow`、`img2pdf` 等。
+- **支持官网滑块验证**：程序打开浏览器，你手动拖一次滑块，它自动捕获验证码并继续下载（可选依赖 `playwright`；也可手动粘贴验证码）。
 - **无损合成**：直接把 PNG 的压缩数据嵌入 PDF（`/FlateDecode + /Predictor 15`），不解码、不重压缩像素，**画质 100% 保留**，速度快、占用内存低。
 - **并发下载 + 断点续传 + 自动重试**：站点限流较严（偶发 503/502），程序会自动退避重试；已下载的页会被跳过。
 - **自动命名**：默认用「批准号_项目名称_结题报告.pdf」命名。
@@ -30,7 +31,20 @@
 > 说明：可执行文件由 PyInstaller 打包，已内置运行环境（约 10~15 MB）。首次运行稍慢属正常。  
 > 仓库已内置 GitHub Actions 工作流，**打一个 `v*` 标签或手动触发即可自动构建三平台可执行文件并发布到 Releases**。
 
-## 📦 用 Python 运行（需要 Python 3.8+，零依赖）
+## 🔐 官网滑块验证（2026 年起必读）
+
+国自然官网已给结题报告加上滑块验证。程序**不会自动破解验证码**，而是让你本人完成一次验证：
+
+1. 运行程序并给出报告网址；
+2. 程序检测到官网返回 `460 请完成滑块验证后查看报告`，会自动打开 Edge/Chrome 的详情页；
+3. 你在浏览器里点击 **结题报告全文 → 在线阅读**，拖动滑块完成验证；
+4. 程序捕获这次验证产生的 `tryCode`，自动继续下载并合成 PDF。
+
+如果不想自动打开浏览器，可以加 `--no-browser`，然后按提示从开发者工具里复制 `tryCode` 粘贴进来；也可以直接用 `--verify-code <tryCode>` 传入。
+
+> 自动等待浏览器需要可选依赖：`pip install playwright`（用系统自带 Edge/Chrome，无需额外下载浏览器）。Windows 自带 Edge，一般可直接使用。
+
+## 📦 用 Python 运行（需要 Python 3.8+）
 
 整个 Python 实现只有 **一个文件**：[`nsfc_report.py`](nsfc_report.py)。下载它（或克隆本仓库）即可：
 
@@ -59,8 +73,17 @@ python nsfc_report.py abcddb1be318ac2b96badc78c9af18aa
 # 不带参数运行 = 交互模式（提示你粘贴网址，跑完暂停）
 python nsfc_report.py
 
-# 指定输出路径 / 并发数
-python nsfc_report.py <url> -o my_report.pdf -w 12
+# 指定输出路径 / 并发数（默认 4，降低限流风险）
+python nsfc_report.py <url> -o my_report.pdf -w 4
+
+# 手动提供滑块验证后的 tryCode（不打开浏览器）
+python nsfc_report.py <url> --verify-code <tryCode>
+
+# 不自动打开浏览器，运行时按提示粘贴 tryCode
+python nsfc_report.py <url> --no-browser
+
+# 指定浏览器（msedge / chrome / 可执行文件地址）与等待超时
+python nsfc_report.py <url> --browser chrome --verify-timeout 300
 
 # 保留下载的逐页 PNG（默认用临时目录，合成后删除）
 python nsfc_report.py <url> --keep-images --images-dir ./imgs
@@ -77,7 +100,11 @@ python nsfc_report.py <url> --no-pdf --keep-images
 | `-o, --output`     | 输出 PDF 路径（默认按项目名自动命名）   |
 | `-d, --images-dir` | 图片保存目录（默认临时目录，合成后自动清理）  |
 | `--keep-images`    | 保留下载的逐页图片               |
-| `-w, --workers`    | 并发线程数，默认 8              |
+| `-w, --workers`    | 并发线程数，默认 4（降低限流风险）      |
+| `--verify-code`    | 直接传入滑块验证后的 `tryCode`       |
+| `--no-browser`     | 不自动打开浏览器等待验证，改为手动粘贴    |
+| `--browser`        | 自动验证用浏览器：`msedge` / `chrome` / 可执行文件路径，默认 `msedge` |
+| `--verify-timeout` | 等待用户完成滑块的秒数，默认 300        |
 | `--last N`         | 直接指定末页页码（跳过自动探测）        |
 | `--no-pdf`         | 只下载图片，不合成 PDF           |
 | `--no-name`        | 用报告 ID 命名，不查询项目名        |
@@ -104,9 +131,10 @@ build_pdf([f"imgs/page_{i:03d}.png" for i in range(1, last + 1)], "report.pdf")
 
 - **分页接口**  
   `POST https://kd.nsfc.cn/api/baseQuery/completeProjectReport`  
-  请求体为**表单编码**（`application/x-www-form-urlencoded`），字段 `id`（报告 ID）+ `index`（页码，从 1 起）。  
-  返回：`{"code":200,"data":{"url":"/report/U1/<hash>"}}`，其中 `url` 即该页 PNG 地址。
+  请求体为**表单编码**（`application/x-www-form-urlencoded`），字段 `id`（报告 ID）+ `index`（页码，从 1 起）。
   - 注意：该接口只接受表单编码，发 JSON 会返回 400。
+  - 2026 年起，未验证时返回 `{"code":460,"message":"请完成滑块验证后查看报告"}`。用户拖完滑块后，首次请求需带 `tryCode`（即 `captchaVerification`）；成功后响应会返回 `reportToken`，后续请求改用 `reportToken`，且每次响应会轮换新 token。
+  - 正常返回：`{"code":200,"data":{"url":"/report/U1/<hash>","reportToken":"..."}}`，其中 `url` 即该页 PNG 地址。
   - 页码越界时接口仍会给出一个 url，但实际是 404 HTML（约 150 字节），据此可用 HEAD 请求二分探测真实的最后一页。
 - **项目信息接口**（用于自动命名）  
   `POST https://kd.nsfc.cn/api/baseQuery/conclusionProjectInfo/<ID>`
@@ -136,10 +164,22 @@ git tag v1.0.0 && git push origin v1.0.0
 
 ## ❓ 常见问题
 
-- **下载中途报 503/502？** 站点限流，程序已内置重试与退避；也可降低并发（`-w 4`）后重跑，已下载的页会自动跳过（断点续传）。
+- **提示“请完成滑块验证后查看报告”（code 460）？** 这是官网新增验证，不是程序故障。程序会自动打开浏览器让你拖滑块；若不便自动打开，用 `--no-browser` 手动复制 `tryCode`，或用 `--verify-code` 直接传入。
+- **下载中途又要求验证？** 验证码有时效；程序会再次提示你重新完成验证，已下载的页面会自动跳过。
+- **下载中途报 503/502？** 站点限流，程序已内置重试与退避；也可降低并发（`-w 2`）后重跑，已下载的页会自动跳过（断点续传）。
 - **双击 exe 一闪就没了 / 不能输入网址？** 新版已支持：不带参数运行时进入**交互模式**——显示提示后等待你粘贴网址，运行结束也会**暂停等你按回车**再退出。若仍闪退，多为杀毒软件误报或系统权限拦截，可尝试在命令行运行以查看报错信息。
 - **想重跑/更新？** 直接加 `--keep-images --images-dir <同一目录>` 再跑，即可复用已下载图片。
 - **生成的 PDF 很大？** 图片本身是 200dpi 的彩色 PNG，体积≈原始图片之和。如需瘦身可自行用工具压缩。
+
+## ✅ 本地测试
+
+仓库自带模拟官网接口的回归测试，不访问 kd.nsfc.cn：
+
+```bash
+python tests/test_nsfc_report.py
+```
+
+覆盖：460 检测、手动 tryCode 下载与 PDF 合成、浏览器捕获 tryCode。
 
 ## ⚠️ 免责声明
 
