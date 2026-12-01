@@ -38,9 +38,11 @@
 1. 运行程序并给出报告网址；
 2. 程序检测到官网返回 `460 请完成滑块验证后查看报告`，会自动打开 Edge/Chrome 的详情页；
 3. 你在浏览器里点击 **结题报告全文 → 在线阅读**，拖动滑块完成验证；
-4. 程序捕获这次验证产生的 `tryCode`，自动继续下载并合成 PDF。
+4. 程序捕获这次验证成功后响应里的 **`reportToken`**，自动继续下载并合成 PDF。
 
-如果不想自动打开浏览器，可以加 `--no-browser`，然后按提示从开发者工具里复制 `tryCode` 粘贴进来；也可以直接用 `--verify-code <tryCode>` 传入。
+> ⚠️ `tryCode`（Payload 里的 `captchaVerification`）**只能用一次**：浏览器页面已经用它换取了 `reportToken`，程序再复用就会报「验证码错误或已过期」。因此程序优先使用捕获到的 `reportToken`，不会复用已消费的 `tryCode`。
+
+如果不想自动打开浏览器，可以加 `--no-browser`：按提示从开发者工具的 **completeProjectReport → Response** 里复制 `data.reportToken` 粘贴进来；也可以用 `--report-token <token>` 直接传入。`--verify-code <tryCode>` 仅作为备用，通常不可用。
 
 > 自动等待浏览器需要可选依赖：`pip install playwright`（用系统自带 Edge/Chrome，无需额外下载浏览器）。Windows 自带 Edge，一般可直接使用。
 
@@ -76,8 +78,8 @@ python nsfc_report.py
 # 指定输出路径 / 并发数（默认 4，降低限流风险）
 python nsfc_report.py <url> -o my_report.pdf -w 4
 
-# 手动提供滑块验证后的 tryCode（不打开浏览器）
-python nsfc_report.py <url> --verify-code <tryCode>
+# 手动提供滑块成功后响应里的 reportToken（推荐，不打开浏览器）
+python nsfc_report.py <url> --report-token <token>
 
 # 不自动打开浏览器，运行时按提示粘贴 tryCode
 python nsfc_report.py <url> --no-browser
@@ -101,7 +103,8 @@ python nsfc_report.py <url> --no-pdf --keep-images
 | `-d, --images-dir` | 图片保存目录（默认临时目录，合成后自动清理）  |
 | `--keep-images`    | 保留下载的逐页图片               |
 | `-w, --workers`    | 并发线程数，默认 4（降低限流风险）      |
-| `--verify-code`    | 直接传入滑块验证后的 `tryCode`       |
+| `--report-token`   | 直接传入滑块成功后响应里的 `reportToken`（推荐） |
+| `--verify-code`    | 备用：传入 `tryCode`（单次使用，通常已被页面消费） |
 | `--no-browser`     | 不自动打开浏览器等待验证，改为手动粘贴    |
 | `--browser`        | 自动验证用浏览器：`msedge` / `chrome` / 可执行文件路径，默认 `msedge` |
 | `--verify-timeout` | 等待用户完成滑块的秒数，默认 300        |
@@ -133,7 +136,7 @@ build_pdf([f"imgs/page_{i:03d}.png" for i in range(1, last + 1)], "report.pdf")
   `POST https://kd.nsfc.cn/api/baseQuery/completeProjectReport`  
   请求体为**表单编码**（`application/x-www-form-urlencoded`），字段 `id`（报告 ID）+ `index`（页码，从 1 起）。
   - 注意：该接口只接受表单编码，发 JSON 会返回 400。
-  - 2026 年起，未验证时返回 `{"code":460,"message":"请完成滑块验证后查看报告"}`。用户拖完滑块后，首次请求需带 `tryCode`（即 `captchaVerification`）；成功后响应会返回 `reportToken`，后续请求改用 `reportToken`，且每次响应会轮换新 token。
+  - 2026 年起，未验证时返回 `{"code":460,"message":"请完成滑块验证后查看报告"}`。用户拖完滑块后，页面自己先用 `tryCode`（即 `captchaVerification`）换取 `reportToken`；**tryCode 单次有效**，程序必须捕获响应里的 `reportToken` 再继续，否则会得到 `460 验证码错误或已过期`。后续请求用 `reportToken`，且每次响应会轮换新 token。
   - 正常返回：`{"code":200,"data":{"url":"/report/U1/<hash>","reportToken":"..."}}`，其中 `url` 即该页 PNG 地址。
   - 页码越界时接口仍会给出一个 url，但实际是 404 HTML（约 150 字节），据此可用 HEAD 请求二分探测真实的最后一页。
 - **项目信息接口**（用于自动命名）  
@@ -164,7 +167,8 @@ git tag v1.0.0 && git push origin v1.0.0
 
 ## ❓ 常见问题
 
-- **提示“请完成滑块验证后查看报告”（code 460）？** 这是官网新增验证，不是程序故障。程序会自动打开浏览器让你拖滑块；若不便自动打开，用 `--no-browser` 手动复制 `tryCode`，或用 `--verify-code` 直接传入。
+- **提示“请完成滑块验证后查看报告”（code 460）？** 这是官网新增验证，不是程序故障。程序会自动打开浏览器让你拖滑块；若不便自动打开，用 `--no-browser` 手动复制 **`reportToken`**（Response 里的 `data.reportToken`），或用 `--report-token` 直接传入。
+- **报“验证码错误或已过期”？** 说明用了已经被页面消费掉的 `tryCode`。请重新完成验证并使用 `reportToken`；新版程序已自动优先使用 `reportToken`，不会再复用 `tryCode`。
 - **下载中途又要求验证？** 验证码有时效；程序会再次提示你重新完成验证，已下载的页面会自动跳过。
 - **下载中途报 503/502？** 站点限流，程序已内置重试与退避；也可降低并发（`-w 2`）后重跑，已下载的页会自动跳过（断点续传）。
 - **双击 exe 一闪就没了 / 不能输入网址？** 新版已支持：不带参数运行时进入**交互模式**——显示提示后等待你粘贴网址，运行结束也会**暂停等你按回车**再退出。若仍闪退，多为杀毒软件误报或系统权限拦截，可尝试在命令行运行以查看报错信息。

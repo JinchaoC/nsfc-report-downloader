@@ -67,21 +67,24 @@ def extract_report_id(text: str) -> str:
 # --------------------------------------------------------------------------- #
 # 滑块验证（必须由用户本人完成，不自动破解）
 # --------------------------------------------------------------------------- #
-def capture_try_code_with_browser(report_url: str, timeout: int = 300,
-                                  browser: str = "msedge", verbose: bool = True,
-                                  headless: bool = False) -> str:
-    """打开真实浏览器，等待用户手动拖滑块，并捕获官网请求里的 tryCode。
+def capture_verification_with_browser(report_url: str, timeout: int = 300,
+                                      browser: str = "msedge", verbose: bool = True,
+                                      headless: bool = False) -> tuple:
+    """打开真实浏览器，等用户手动拖滑块，返回 (tryCode, reportToken)。
 
-    需要 playwright（可选依赖）。不绕过验证码，只监听用户自己触发的请求。
+    tryCode 是单次使用的：页面自己会用它换取 reportToken。因此优先捕获
+    completeProjectReport 的 200 响应里的 reportToken，避免重复消费 tryCode。
+    需要 playwright（可选依赖）；不绕过验证码，只监听用户自己触发的请求。
     """
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
             "未安装 playwright。请执行 `pip install playwright`，"
-            "或改用 --verify-code 手动粘贴验证码。") from exc
+            "或改用 --report-token / --verify-code 手动传入。") from exc
 
-    captured: list[str] = []
+    captured_try: list[str] = []
+    captured_token: list[str] = []
     with sync_playwright() as p:
         launch_kwargs: dict = {"headless": headless}
         if browser in ("msedge", "chrome"):
@@ -100,56 +103,73 @@ def capture_try_code_with_browser(report_url: str, timeout: int = 300,
                 return
             m = re.search(r"(?:^|&)tryCode=([^&]+)", request.post_data or "")
             if m:
-                captured.append(urllib.parse.unquote(m.group(1)))
+                captured_try.append(urllib.parse.unquote(m.group(1)))
+
+        def on_response(response):
+            if "completeProjectReport" not in response.url:
+                return
+            try:
+                payload = json.loads(response.text())
+            except Exception:
+                return
+            data = payload.get("data") or {}
+            if payload.get("code") == 200 and data.get("reportToken"):
+                captured_token.append(data["reportToken"])
 
         page.on("request", on_request)
+        page.on("response", on_response)
         try:
             page.goto(report_url, timeout=30000)
             if verbose:
                 print("\n[验证] 已在浏览器打开报告页面。请点击『结题报告全文 / 在线阅读』，")
                 print("[验证] 然后拖动滑块完成验证。程序会自动继续，最多等待 5 分钟……")
             deadline = time.time() + timeout
-            while time.time() < deadline and not captured:
+            while time.time() < deadline and not captured_token:
                 page.wait_for_timeout(1000)
         finally:
             browser_obj.close()
 
-    if not captured:
+    if not captured_token and not captured_try:
         raise RuntimeError("等待滑块验证超时（未捕获到验证结果）。")
-    return captured[0]
+    return (captured_try[0] if captured_try else None,
+            captured_token[-1] if captured_token else None)
 
 
-def prompt_try_code() -> str:
-    """无浏览器自动化时，引导用户从开发者工具里复制 tryCode。"""
+def prompt_verification() -> tuple:
+    """无浏览器自动化时，引导用户从开发者工具复制 reportToken（优先）。"""
     print("\n[验证] 官网要求滑块验证。请按以下步骤操作：")
     print("  1. 用浏览器打开报告详情页，点击『结题报告全文 / 在线阅读』并拖动滑块；")
     print("  2. 按 F12 打开开发者工具 → Network（网络）→ 筛选 Fetch/XHR；")
-    print("  3. 找到 completeProjectReport 请求 → Payload/Form Data → 复制 tryCode 的值；")
-    print("  4. 粘贴到下方并回车（也可以用 --verify-code 参数直接传入）。")
-    value = input("tryCode（captchaVerification）：").strip()
-    if not value:
+    print("  3. 找到 completeProjectReport 请求 → Response（响应）→ 复制 data.reportToken 的值；")
+    print("     注意：Payload 里的 tryCode 只能用一次，页面已经消费掉了，通常不能复用。")
+    print("  4. 粘贴 reportToken 后回车；若确实没有，也可直接回车再粘贴 tryCode。")
+    token = input("reportToken（推荐）：").strip()
+    code = "" if token else input("tryCode（备用）：").strip()
+    if not token and not code:
         raise RuntimeError("未提供验证码，已取消。")
-    return value
+    return (code or None, token or None)
 
 
 def ensure_verification(client: "NsfcClient", args, report_id: str,
                         verbose: bool = True) -> None:
-    """确保 client 持有可用的验证码；不自动破解滑块。"""
-    code = args.verify_code
-    if not code and not args.no_browser:
+    """确保 client 持有可用的令牌；不自动破解滑块。"""
+    try_code = args.verify_code
+    report_token = args.report_token
+    if not try_code and not report_token and not args.no_browser:
         url = f"{BASE}/finalDetails?id={report_id}"
         try:
-            code = capture_try_code_with_browser(
+            try_code, report_token = capture_verification_with_browser(
                 url, timeout=args.verify_timeout, browser=args.browser, verbose=verbose)
         except RuntimeError as exc:
             if verbose:
                 print(f"[验证] 浏览器自动等待不可用：{exc}", file=sys.stderr)
-    if not code:
-        code = prompt_try_code()
-    client.try_code = code
-    client.report_token = None
+    if not try_code and not report_token:
+        try_code, report_token = prompt_verification()
+    client.try_code = try_code
+    client.report_token = report_token
     if verbose:
-        print("[验证] 已取得验证码，继续下载……")
+        kind = "reportToken" if report_token else "tryCode"
+        print(f"[验证] 已取得 {kind}，继续下载……")
 
 
 # --------------------------------------------------------------------------- #
@@ -186,10 +206,11 @@ class NsfcClient:
                 fields = {"id": self.report_id, "index": index}
                 with self._token_lock:
                     try_code, token = self.try_code, self.report_token
-                if try_code:
-                    fields["tryCode"] = try_code
-                elif token:
+                # reportToken 优先：tryCode 在浏览器里通常已被页面消费掉
+                if token:
                     fields["reportToken"] = token
+                elif try_code:
+                    fields["tryCode"] = try_code
 
                 body = urllib.parse.urlencode(fields).encode()
                 req = urllib.request.Request(REPORT_API, data=body,
@@ -471,7 +492,8 @@ def parse_args(argv=None):
         epilog=("示例:\n"
                 "  python nsfc_report.py https://kd.nsfc.cn/finalDetails?id=abcddb1b...\n"
                 "  python nsfc_report.py abcddb1be318ac2b96badc78c9af18aa -o 报告.pdf\n"
-                "  python nsfc_report.py <url> --verify-code <tryCode>   # 手动传入滑块验证码\n"
+                "  python nsfc_report.py <url> --report-token <token>   # 手动传入滑块后的 reportToken\n"
+                "  python nsfc_report.py <url> --no-browser              # 按提示手动复制令牌\n"
                 "  python nsfc_report.py <url> --no-browser              # 不自动打开浏览器\n"))
     p.add_argument("source", nargs="?", help="报告网址（含 id=...）或裸报告 ID；"
                                              "省略则进入交互模式（双击运行时）")
@@ -479,7 +501,8 @@ def parse_args(argv=None):
     p.add_argument("-d", "--images-dir", help="图片目录（默认临时目录）")
     p.add_argument("--keep-images", action="store_true", help="保留下载的逐页图片")
     p.add_argument("-w", "--workers", type=int, default=4, help="并发线程数（默认 4，降低限流风险）")
-    p.add_argument("--verify-code", help="手动提供滑块验证后的 tryCode（captchaVerification）")
+    p.add_argument("--report-token", help="手动提供滑块成功后响应里的 reportToken（推荐）")
+    p.add_argument("--verify-code", help="手动提供 tryCode（单次使用，通常已被页面消费）")
     p.add_argument("--no-browser", action="store_true",
                    help="不用浏览器自动等待验证，改为手动粘贴 tryCode")
     p.add_argument("--browser", default="msedge",
@@ -506,14 +529,21 @@ def _run(args) -> int:
 
     client = NsfcClient(report_id, timeout=args.timeout)
 
+    def retry_with_verification(func, label: str):
+        """验证失效时最多重来 3 次（验证码/令牌常被单次消费）。"""
+        for attempt in range(1, 4):
+            try:
+                return func()
+            except VerificationRequired as exc:
+                if attempt == 3:
+                    raise VerificationRequired(f"{label}三次验证均未通过：{exc}") from exc
+                if verbose:
+                    print(f"[验证] {exc}（第 {attempt} 次），重新验证……")
+                ensure_verification(client, args, report_id, verbose)
+
     def resolve_last_page() -> int:
-        try:
-            return find_last_page(client, verbose=verbose)
-        except VerificationRequired:
-            if verbose:
-                print("[验证] 官网要求先完成滑块验证。")
-            ensure_verification(client, args, report_id, verbose)
-            return find_last_page(client, verbose=verbose)
+        return retry_with_verification(
+            lambda: find_last_page(client, verbose=verbose), "探测页数")
 
     last = args.last if args.last > 0 else resolve_last_page()
     if last < 1:
@@ -524,13 +554,9 @@ def _run(args) -> int:
     temp_dir = None
     images_dir = args.images_dir or (temp_dir := tempfile.mkdtemp(prefix="nsfc_report_"))
     try:
-        try:
-            bad = download_pages(client, images_dir, last, workers=args.workers, verbose=verbose)
-        except VerificationRequired:
-            if verbose:
-                print("[验证] 下载过程中验证码失效，请重新完成验证。")
-            ensure_verification(client, args, report_id, verbose)
-            bad = download_pages(client, images_dir, last, workers=args.workers, verbose=verbose)
+        bad = retry_with_verification(
+            lambda: download_pages(client, images_dir, last,
+                                   workers=args.workers, verbose=verbose), "下载")
         if bad:
             print(f"警告：有 {len(bad)} 页下载失败：{bad}", file=sys.stderr)
         if args.no_pdf:
@@ -588,6 +614,9 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         print("\n已取消。")
         code = 130
+    except VerificationRequired as exc:
+        print(f"验证失败：{exc}", file=sys.stderr)
+        code = 6
     except Exception as exc:  # 交互模式下也要让用户看到错误信息
         print(f"发生错误：{exc}", file=sys.stderr)
         code = 1
